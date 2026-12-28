@@ -150,7 +150,19 @@ const LARGE_INPUTS = {
   'regular expressions that never close': ['a.js', lines(' /[', 2 * HALF)],
 };
 
-function staysFast(name, [file, text, limited = false]) {
+// Below the parser limits at both sizes so these cases exercise the rule.
+const ARCHIVE_INPUTS = {
+  'a long pipe with tar at the end': (size) => `cat d/a ${'| cat '.repeat(size)}| tar -x; npm ci`,
+  'many redirections into tar': (size) => `tar -x ${'< d/a '.repeat(size)}; npm ci`,
+  'very long package words': (size) => `npm install file:${'a'.repeat(size * 6)}.tgz`,
+  'many build options with values': (size) => `cargo build --manifest-path d/Cargo.toml ${'--target-dir out '.repeat(size)}`,
+};
+
+for (const [name, script] of Object.entries(ARCHIVE_INPUTS)) {
+  for (const size of [1000, 2000]) staysFast(`${name} (${size})`, [W, afterArtifact(script(size)), false, true]);
+}
+
+function staysFast(name, [file, text, limited = false, complete = false]) {
   test(`stays fast: ${name}`, async (t) => {
     const started = process.cpuUsage();
     const result = await scanTree(t, { [file]: text });
@@ -159,6 +171,7 @@ function staysFast(name, [file, text, limited = false]) {
     const codes = result.incomplete.map((entry) => entry.code);
     assert.equal(codes.includes('security-file-too-large'), false);
     if (limited) assert.ok(codes.some((code) => code.endsWith('work-limit')));
+    if (complete) assert.equal(result.complete, true, codes.join(', '));
   });
 }
 for (const [name, input] of [...Object.entries(INPUTS), ...Object.entries(LARGE_INPUTS)]) staysFast(name, input);

@@ -40,6 +40,8 @@ const plainText = (text) => text.replace(/[\ue000-\ue7ff]/g, (char) => String.fr
 const LIMIT = { code: 'shell-parser-work-limit', message: 'scripts of this workflow are too long together; later ones were not searched for files from artifacts' };
 
 const REDIRECTIONS = new Set(['<', '>', '>>', '<<', '<<-', '>|', '<>', '<<<', '&>', '&>>']);
+const ARCHIVE_READERS = new Set(['cat', 'gunzip', 'gzip', 'zcat']);
+const INPUT_REDIRECTIONS = new Set(['<', '<<', '<<-', '<>', '<<<']);
 const RESERVED = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', '}', 'done', 'fi', 'esac']);
 const DECLARATIONS = new Set(['export', 'readonly', 'declare', 'local']);
 const WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nohup', 'nice', 'timeout', 'stdbuf', 'setsid']);
@@ -70,6 +72,8 @@ const UNZIP_FOLDER = /^-[^-dPx]*d(.*)$/s;
 // Lists, tests or prints an archive and writes no files.
 const UNZIP_READS = /^-[^-dPx]*[cltpvzZ]/;
 
+const TAR_FILE = new RegExp(`^(?:-${TAR_LETTERS}f|--file(?:=|$))(.*)$`, 's');
+
 const SHELL_OPTIONS = { values: { has: (text) => /^[-+][A-Za-z]*[oO]$/.test(text) }, files: new Set(['--rcfile', '--init-file']), code: /^-[A-Za-z]*c$/, checks: /^-[A-Za-z]*n[A-Za-z]*$/ };
 
 // Subcommands that run scripts of the project in the current folder.
@@ -79,8 +83,159 @@ const PACKAGE_MANAGERS = {
   yarn: { folder: ['--cwd'], runs: /^(?!(?:audit|cache|config|info|licenses|list|outdated|versions|why)$)/, alone: true },
 };
 
-// Any other name comes from the registry or from GitHub, also when a folder has the same name.
+// Local paths and tarballs, plus file: specs (and Yarn's link: and portal:).
+// A bare name or owner/repo is a registry or GitHub reference.
 const LOCAL_PACKAGE = /^[./~\ue000-\ue002]|\.(?:tgz|tar|tar\.gz)$/i;
+const INSTALL_RUNS = /^(?:i|install|add)$/;
+const PACKAGE_VALUES = {
+  npm: new Set(['--cache', '--registry', '--loglevel', '--script-shell', '--userconfig', '--globalconfig', '--workspace', '-w', '--tag']),
+  pnpm: new Set(['--cache-dir', '--store-dir', '--registry', '--filter', '-F', '--tag']),
+  yarn: new Set(['--cache-folder', '--modules-folder', '--global-folder', '--mutex', '--network-timeout', '--registry']),
+};
+const PACKAGE_PROTOCOL = /^(?:[\w.-]+@|@[\w.-]+\/[\w.-]+@)?([a-z]+):(.+)$/is;
+
+function localPackage(text, program) {
+  const protocol = PACKAGE_PROTOCOL.exec(text);
+  if (protocol !== null) {
+    const [, name, path] = protocol;
+    return name === 'file' || (program === 'yarn' && (name === 'link' || name === 'portal')) ? path : null;
+  }
+  return LOCAL_PACKAGE.test(text) ? text : null;
+}
+
+// Only the options and commands whose meaning is known here. Options that
+// name a project are distinct from those that merely take a path as data.
+function cliOptions({ folder = '', project = '', packages = '', values = '', flags = '', short = '', stops = '' } = {}) {
+  const words = (text) => text === '' ? [] : text.split(' ');
+  return {
+    values: new Map([
+      ...words(folder).map((name) => [name, 'folder']),
+      ...words(project).map((name) => [name, 'project']),
+      ...words(packages).map((name) => [name, 'package']),
+      ...words(values).map((name) => [name, 'value']),
+    ]),
+    flags: new Set(words(flags)),
+    short: new Set(words(short)),
+    stops: new Set(['-h', '--help', '--version', ...words(stops)]),
+  };
+}
+
+const GO_OPTIONS = cliOptions({
+  values: '-asmflags -buildmode -compiler -covermode -coverpkg -exec -gccgoflags -gcflags -ldflags -mod -modfile -o -overlay -p -pgo -pkgdir -tags -toolexec -bench -benchtime -count -coverprofile -cpu -fuzz -fuzztime -outputdir -parallel -run -shuffle -skip -timeout -vet',
+  flags: '-a -asan -benchmem -buildvcs -cover -failfast -json -linkshared -modcacherw -msan -race -short -trimpath -v -work -x',
+  stops: '-n',
+});
+const FILE_COMMANDS = {
+  npx: cliOptions({
+    packages: '-p --package',
+    values: '--cache --loglevel --prefix --registry --script-shell --shell',
+    flags: '-y --yes --no --no-install --ignore-scripts --quiet -q',
+    stops: '-v -c --call',
+  }),
+  java: cliOptions({
+    values: '-cp -classpath --class-path -p --module-path --upgrade-module-path --add-modules --limit-modules --add-reads --add-exports --add-opens --patch-module',
+    flags: '-ea -enableassertions -da -disableassertions -esa -dsa -server -client -showversion --show-version',
+    stops: '-version -? --help-extra -X --dry-run --list-modules --describe-module -d --validate-modules',
+  }),
+  bun: cliOptions({
+    folder: '--cwd',
+    values: '-c --config --env-file --preload -r --require --import --conditions --console-depth --extension-order -l --loader --main-fields --port --tsconfig-override',
+    flags: '--bun --hot --watch --check --smol --no-env-file --no-install --silent',
+    stops: '-v --revision -e --eval -p --print',
+  }),
+  deno: cliOptions({
+    values: '-c --config --import-map --location --cert --lock --v8-flags',
+    flags: '-q --quiet -r --allow-all --allow-read --allow-write --allow-net --allow-env --allow-run --allow-ffi --allow-sys --allow-import --no-config --no-lock --no-prompt --check --no-check --watch --cached-only --reload --env-file',
+  }),
+};
+
+const BUILD_COMMANDS = {
+  cargo: {
+    runs: /^(?:build|b|check|c|clippy|doc|d|run|r|test|t|bench|rustc|rustdoc)$/,
+    options: cliOptions({
+      project: '--manifest-path',
+      values: '-p --package -j --jobs -F --features --target --target-dir --profile --bin --example --test --bench --exclude --config --color --message-format',
+      flags: '-q --quiet -v -vv --verbose --release --all-features --no-default-features --all-targets --lib --bins --examples --tests --benches --workspace --locked --offline --frozen --no-run --no-deps --no-fail-fast --keep-going',
+      short: '-p -j -F',
+      stops: '-V --list --dry-run',
+    }),
+  },
+  mvn: {
+    runs: /^(?:validate|initialize|(?:generate|process)-(?:test-)?(?:sources|resources)|compile|process-(?:test-)?classes|test-compile|test|prepare-package|package|(?:pre-|post-)?integration-test|verify|install|deploy|(?:pre-|post-)?clean|(?:pre-|post-)?site|site-deploy)$/,
+    options: cliOptions({
+      project: '-f --file',
+      values: '-D --define -P --activate-profiles -T --threads -s --settings -gs --global-settings -pl --projects -rf --resume-from -l --log-file --color',
+      flags: '-B --batch-mode -q --quiet -o --offline -U --update-snapshots -nsu --no-snapshot-updates -N --non-recursive -am --also-make -amd --also-make-dependents -e --errors -X --debug -V --show-version -ntp --no-transfer-progress -fae --fail-at-end -ff --fail-fast -fn --fail-never',
+      short: '-D -P -T',
+      stops: '-v',
+    }),
+  },
+  gradle: {
+    runs: /^:?(?:[\w.-]+:)*(?:(?:build|check|clean|run|jar|war|bootJar|bootWar|shadowJar)|(?:assemble|bundle|install|publish|test)(?:[A-Z]\w*)?)$/,
+    options: cliOptions({
+      folder: '-p --project-dir',
+      project: '-b --build-file -c --settings-file',
+      values: '-I --init-script -g --gradle-user-home --project-cache-dir --include-build --max-workers --console --warning-mode -x --exclude-task -P --project-prop -D --system-prop',
+      flags: '-q --quiet -i --info -d --debug -s --stacktrace -S --full-stacktrace --no-daemon --daemon --offline --scan --no-scan --parallel --no-parallel --continue --rerun-tasks --build-cache --no-build-cache --configuration-cache --no-configuration-cache --refresh-dependencies',
+      short: '-P -D',
+      stops: '-v -m --dry-run --task-graph',
+    }),
+  },
+  bundle: {
+    runs: /^install$/,
+    options: cliOptions({
+      project: '--gemfile',
+      values: '-j --jobs --path --retry --with --without --binstubs --shebang',
+      flags: '--local --quiet --verbose --deployment --frozen --redownload --no-cache --full-index --standalone',
+      stops: '-v',
+    }),
+  },
+  composer: {
+    runs: /^(?:install|i|update|u|upgrade)$/,
+    options: cliOptions({
+      folder: '-d --working-dir',
+      values: '--prefer-install',
+      flags: '-q --quiet -v -vv -vvv --verbose -n --no-interaction --no-ansi --ansi --profile --no-plugins --no-scripts --no-dev --no-progress --no-autoloader --prefer-dist --prefer-source --optimize-autoloader -o --classmap-authoritative -a --ignore-platform-reqs',
+      short: '-d',
+      stops: '-V --dry-run',
+    }),
+  },
+  poetry: {
+    runs: /^install$/,
+    options: cliOptions({
+      folder: '-C --directory',
+      project: '-P --project',
+      values: '--with --without --only -E --extras',
+      flags: '-q --quiet -v -vv -vvv --verbose -n --no-interaction --no-ansi --ansi --no-plugins --no-cache --no-root --no-directory --only-root --compile --all-extras --all-groups --sync',
+      short: '-C -P -E',
+      stops: '-V --dry-run',
+    }),
+  },
+};
+
+function cliOption(text, options) {
+  const equals = text.indexOf('=');
+  let name = equals === -1 ? text : text.slice(0, equals);
+  let value = equals === -1 ? undefined : text.slice(equals + 1);
+  if (!options.values.has(name) && options.short.has(name.slice(0, 2)) && name.length > 2) {
+    name = text.slice(0, 2);
+    value = text.slice(2);
+  }
+  if (options.stops.has(name)) return null;
+  const kind = options.values.get(name);
+  if (kind !== undefined) return { name, kind, value };
+  if (options.flags.has(name)) return { name };
+  return null;
+}
+
+const LOCAL_GO = /^(?:\.{1,2}(?:\/|$)|\/)|\.go$/;
+const SCRIPT_FILE = /^(?:[./\ue000-\ue002])|\/|\.(?:[cm]?[jt]sx?)$/;
+// Options written in one word: VM options of Java, and short permissions such as -RW and features of Deno.
+const INLINE_OPTIONS = {
+  java: /^(?:-X(?:ms|mx|ss|log|X:)\S+|-D\S+)/,
+  deno: /^(?:-[AEINRSW]+(?:=|$)|--unstable(?:-|$))/,
+};
+const PYTEST_INSPECTS = /^(?:-h|--help|-V|-VV|--version)(?:=|$)/;
 
 /** Event names that no pull request from a fork can cause. */
 const TRUSTED_EVENTS = '(?:push|schedule|workflow_dispatch|repository_dispatch|release|create|delete|merge_group)';
@@ -551,6 +706,8 @@ class JobReader {
     let command = { words: [], input: [] };
     let pipe = [];
     let redirection = null;
+    let takesStdin = false;
+    let readsFile = false;
 
     const finish = (piped) => {
       if (command.words.length > 0) {
@@ -561,6 +718,7 @@ class JobReader {
       if (!piped) pipe = [];
       command = { words: [], input: [] };
       redirection = null;
+      takesStdin = false;
     };
 
     for (let index = 0; index < tokens.length; index += 1) {
@@ -568,17 +726,27 @@ class JobReader {
       if (token.type === 'word') {
         if (redirection === null) command.words.push(token);
         else if (redirection === '<') command.input.push(token);
+        if (takesStdin && readsFile) command.stdin = token;
         redirection = null;
+        takesStdin = false;
         continue;
       }
       const operator = token.operator;
       if (REDIRECTIONS.has(operator)) {
         // In "2>file" the number belongs to the redirection.
         const last = command.words.at(-1);
-        if (last !== undefined && last.end === token.start && /^\d+$/.test(last.text)) command.words.pop();
+        const descriptor = last !== undefined && last.end === token.start && /^\d+$/.test(last.text) ? command.words.pop().text : undefined;
+        const input = INPUT_REDIRECTIONS.has(operator);
+        takesStdin = descriptor === '0' || (descriptor === undefined && input);
+        readsFile = operator === '<' && redirection !== '<<'; // The lexer can split <<< into << and <.
+        if (takesStdin) command.stdin = null;
+        if ((!input && (descriptor === undefined || descriptor === '1')) || (operator === '<>' && descriptor === '1')) {
+          command.redirectsOutput = true;
+        }
         redirection = operator;
       } else if (operator === '&' && redirection !== null) {
         // ">&2" and "2>&1": the word behind it is a number.
+        readsFile = false;
       } else if (operator === '(') {
         const next = tokens[index + 1];
         if (command.words.length === 1 && next?.operator === ')') {
@@ -591,6 +759,7 @@ class JobReader {
         command = { words: [], input: [] };
         pipe = [];
         redirection = null;
+        takesStdin = false;
       } else if (operator === ')') {
         const group = groups.pop();
         if (group === undefined) {
@@ -638,7 +807,7 @@ class JobReader {
       return;
     }
     if (name === 'gh') return this.readDownload(args);
-    if (program === 'unzip' || program === 'tar') return this.readUnpacking(program, args);
+    if (program === 'unzip' || program === 'tar') return this.readUnpacking(program, args, command, pipe.at(-1));
     if (name === 'eval') {
       const download = args.flatMap((word) => this.printedWords(word)).map((word) => this.downloadOf(this.place(word))).find(Boolean);
       return this.report(download, 'eval');
@@ -647,6 +816,9 @@ class JobReader {
       const download = this.downloadOf(toPlace(name, this.folder));
       if (download !== undefined) return this.report(download, this.label(words[0]));
     }
+    if (ARCHIVE_READERS.has(program) && !command.redirectsOutput) {
+      command.archiveReader = { program, args, folder: this.folder };
+    }
     if (name === 'source' || name === '.') {
       const [file] = args;
       return file === undefined ? this.runsInput(command, [], name) : this.runsFile(file);
@@ -654,6 +826,18 @@ class JobReader {
     if (SHELLS.has(program)) return this.readInterpreter(program, SHELL_OPTIONS, args, command, pipe, depth);
     const interpreter = INTERPRETERS.find(([pattern]) => pattern.test(program));
     if (interpreter !== undefined) return this.readInterpreter(program, interpreter[1], args, command, pipe, depth);
+    if (Object.hasOwn(FILE_COMMANDS, program)) return this.readFileCommand(program, args);
+    if (program === 'go') return this.readGo(args);
+    if (program === 'pytest') {
+      const texts = args.map((word) => this.wordText(word));
+      if (texts.some((text) => PYTEST_INSPECTS.test(text))) return;
+      // Behind an option a word can be its value, so only paths in front of the first one are read.
+      const end = texts.findIndex((text) => text.startsWith('-'));
+      const paths = end === -1 ? args : args.slice(0, end);
+      const download = [this.folder, ...paths.map((word) => this.place(word))].map((place) => this.downloadOf(place)).find(Boolean);
+      return this.report(download, program);
+    }
+    if (Object.hasOwn(BUILD_COMMANDS, program)) return this.readBuildCommand(program, args);
     if (program === 'make' || program === 'gmake') return this.readMake(program, args);
     if (Object.hasOwn(PACKAGE_MANAGERS, program)) this.readPackageManager(program, args);
   }
@@ -760,6 +944,127 @@ class JobReader {
     if (!checks) this.runsInput(command, pipe, program);
   }
 
+  readFileCommand(program, args) {
+    const options = FILE_COMMANDS[program];
+    let folder = this.folder;
+    let subcommand = '';
+    for (let index = 0; index < args.length; index += 1) {
+      const text = this.wordText(args[index]);
+      if (text === '--' && program !== 'java') {
+        const next = args[index + 1];
+        if (next !== undefined && (program !== 'deno' || subcommand === 'run')) this.reportFileCommand(program, next, folder);
+        return;
+      }
+      if ((program === 'java' && text === '-jar') || (program === 'deno' && subcommand === '' && text === 'run') ||
+          (program === 'bun' && subcommand === '' && text === 'run')) {
+        subcommand = text;
+        if (program !== 'java') continue;
+        const jar = args[index + 1];
+        if (jar !== undefined) this.runsFile(jar);
+        return;
+      }
+      if (!text.startsWith('-')) {
+        // Deno also runs a file without "run".
+        if (program !== 'java' && (program !== 'deno' || subcommand === 'run' || SCRIPT_FILE.test(text))) this.reportFileCommand(program, args[index], folder);
+        return;
+      }
+      if (INLINE_OPTIONS[program]?.test(text)) continue;
+      const option = cliOption(text, options);
+      if (option === null) return;
+      if (option.kind === undefined) continue;
+      const value = option.value ?? (args[index + 1] === undefined ? '' : this.wordText(args[(index += 1)]));
+      if (value === '') return;
+      if (option.kind === 'folder') folder = toPlace(value, this.folder);
+      else if (option.kind === 'package') {
+        // npx installs this package before it runs the command.
+        const file = localPackage(value, program);
+        const download = file === null ? undefined : this.downloadOf(toPlace(file, folder));
+        if (download !== undefined) return this.report(download, this.label(args[index]));
+      }
+    }
+  }
+
+  reportFileCommand(program, word, folder) {
+    const text = this.wordText(word);
+    if (program === 'bun' && !SCRIPT_FILE.test(text)) return;
+    if (program === 'deno' && /^(?:[a-z][\w+.-]*:|-?$)/i.test(text)) return;
+    const file = program === 'npx' ? localPackage(text, program) : text;
+    if (file !== null) this.report(this.downloadOf(toPlace(file, folder)), this.label(word));
+  }
+
+  readGo(args) {
+    let index = 0;
+    let folder = this.folder;
+    const first = args[0] === undefined ? '' : this.wordText(args[0]);
+    if (first === '-C' || first.startsWith('-C=')) {
+      const value = first === '-C' ? (args[++index] === undefined ? '' : this.wordText(args[index])) : first.slice(3);
+      if (value === '') return;
+      folder = toPlace(value, folder);
+      index += 1;
+    }
+    const action = args[index] === undefined ? '' : this.wordText(args[index]);
+    if (!/^(?:build|generate|run|test)$/.test(action)) return;
+    while (++index < args.length) {
+      const text = this.wordText(args[index]);
+      if (text === '--') {
+        index += 1;
+        break;
+      }
+      if (!text.startsWith('-')) break;
+      // Go's flag package also accepts two leading dashes.
+      const option = cliOption(text.replace(/^--(?=.)/, '-'), GO_OPTIONS);
+      if (option === null) return;
+      if (option.kind !== undefined && option.value === undefined && ++index >= args.length) return;
+    }
+    if (action !== 'run') {
+      this.report(this.downloadOf(folder), `go ${action}`);
+      return;
+    }
+    const file = args[index] === undefined ? '' : this.wordText(args[index]);
+    if (LOCAL_GO.test(file)) {
+      this.report(this.downloadOf(toPlace(file, folder)), this.label(args[index]));
+    }
+  }
+
+  readBuildCommand(program, args) {
+    const { options, runs } = BUILD_COMMANDS[program];
+    let folder = this.folder;
+    let project;
+    let action;
+    let positional = false;
+    let noScripts = false;
+    let noPlugins = false;
+    // `cargo +nightly build` names a toolchain first.
+    const start = program === 'cargo' && args[0] !== undefined && this.wordText(args[0]).startsWith('+') ? 1 : 0;
+    for (let index = start; index < args.length; index += 1) {
+      const text = this.wordText(args[index]);
+      if (text === '--' && !positional) {
+        if (program === 'cargo' || program === 'bundle') break;
+        positional = true;
+      } else if (!positional && text.startsWith('-')) {
+        const option = cliOption(text, options);
+        if (option === null) return;
+        if (option.name === '--no-scripts') noScripts = true;
+        if (option.name === '--no-plugins') noPlugins = true;
+        if (option.kind === undefined) continue;
+        const value = option.value ?? (args[index + 1] === undefined ? '' : this.wordText(args[(index += 1)]));
+        if (value === '') return;
+        if (option.kind === 'folder') folder = toPlace(value, this.folder);
+        else if (option.kind === 'project') project = value;
+      } else if (program === 'mvn' || program === 'gradle') {
+        if (runs.test(text)) action ??= text;
+      } else if (action === undefined) {
+        if (!runs.test(text)) return;
+        action = text;
+      }
+    }
+    // `bundle` alone installs.
+    if (program === 'bundle') action ??= 'install';
+    if (action === undefined || (program === 'composer' && noScripts && noPlugins)) return;
+    const place = project === undefined ? folder : toPlace(project, folder);
+    this.report(this.downloadOf(place), `${program} ${action}`);
+  }
+
   readMake(program, args) {
     let folder = this.folder;
     const files = [];
@@ -783,6 +1088,7 @@ class JobReader {
     let subcommand = null;
     let installed;
     let isGlobal = false;
+    let yarnGlobal = false;
     for (let index = 0; index < args.length; index += 1) {
       const text = this.wordText(args[index]);
       if (text === '--') break;
@@ -792,14 +1098,22 @@ class JobReader {
         folder = toPlace(value, this.folder);
       } else if (text === '--ignore-scripts' || text === '--version' || text === '-v' || text === '--help') return;
       else if (text === '--global' || text === '-g') isGlobal = true;
+      else if (PACKAGE_VALUES[program].has(text) || (yarnGlobal && text === '--prefix')) index += 1;
       else if (text.startsWith('-')) continue;
-      else if (subcommand === null) subcommand = text;
-      // A package file or folder from the artifact brings its own scripts.
-      else if (/^(?:i|install|add)$/.test(subcommand) && LOCAL_PACKAGE.test(text)) installed ??= this.downloadOf(this.place(args[index]));
+      else if (subcommand === null && !yarnGlobal && program === 'yarn' && text === 'global') {
+        yarnGlobal = true;
+        isGlobal = true;
+      } else if (subcommand === null) subcommand = text;
+      // Local dependencies come from the artifact even in a global install.
+      else if (installed === undefined && INSTALL_RUNS.test(subcommand)) {
+        const file = localPackage(text, program);
+        if (file !== null) installed = this.downloadOf(toPlace(file, this.folder));
+      }
     }
+    if (yarnGlobal && subcommand !== 'add') return;
     if (subcommand === null ? manager.alone !== true : !manager.runs.test(subcommand)) return;
     // A global install does not run the scripts of the project in the folder.
-    this.report((isGlobal ? undefined : this.downloadOf(folder)) ?? installed, subcommand === null ? program : `${program} ${subcommand}`);
+    this.report((isGlobal ? undefined : this.downloadOf(folder)) ?? installed, subcommand === null ? program : `${program}${yarnGlobal ? ' global' : ''} ${subcommand}`);
   }
 
   /** gh run download <run-id> [--dir folder] */
@@ -817,31 +1131,82 @@ class JobReader {
     if (untrusted) this.mark(folder, { offset: this.commandStart, run: this.step.run });
   }
 
+  /** The last pipe stage may print an archive verbatim or decompress it. */
+  pipedArchive(command) {
+    if (command?.archiveReader === undefined) return undefined;
+    const { program, args, folder } = command.archiveReader;
+    let file;
+    let takesOptions = true;
+    let stdout = program === 'cat' || program === 'zcat';
+    let unpacks = program !== 'gzip';
+    for (const word of args) {
+      const text = this.wordText(word);
+      if (takesOptions && text === '--') takesOptions = false;
+      else if (takesOptions && text.startsWith('-') && text !== '-') {
+        if (program === 'cat') {
+          if (text !== '-u') return undefined;
+        } else if (text === '--stdout' || text === '--to-stdout') stdout = true;
+        else if (text === '--decompress') unpacks = true;
+        else if (/^-[cdfkqv]+$/.test(text)) {
+          stdout ||= text.includes('c');
+          unpacks ||= text.includes('d');
+        }
+        else return undefined;
+      } else {
+        if (file !== undefined) return undefined;
+        file = text;
+      }
+    }
+    // Without a file, gunzip writes to standard output too.
+    const readsInput = file === undefined || file === '-';
+    if (!unpacks || !(stdout || readsInput)) return undefined;
+    if (readsInput) {
+      if (command.stdin == null) return undefined;
+      file = this.wordText(command.stdin);
+    }
+    return this.downloadOf(toPlace(file, folder));
+  }
+
   /** An archive from a marked folder marks the folder it is unpacked to. */
-  readUnpacking(program, args) {
+  readUnpacking(program, args, command, previous) {
     const texts = args.map((word) => this.wordText(word));
     // Where the output folder stands after a first word without a dash, as in "tar xfC name out".
     let folderIndex = -1;
+    let oldFileIndex = -1;
     if (program === 'unzip') {
       if (texts.some((text) => UNZIP_READS.test(text))) return;
     } else {
       // The first word can do without a dash: "tar xzf name".
       if (texts.length > 0 && !texts[0].startsWith('-')) {
-        folderIndex = (texts[0].match(TAR_VALUES) ?? []).lastIndexOf('C') + 1 || -1;
+        const values = texts[0].match(TAR_VALUES) ?? [];
+        folderIndex = values.lastIndexOf('C') + 1 || -1;
+        oldFileIndex = values.lastIndexOf('f') + 1 || -1;
         texts[0] = `-${texts[0]}`;
       }
-      if (!texts.some((text) => TAR_UNPACKS.test(text)) || texts.some((text) => TAR_PRINTS.test(text))) return;
+      if (!texts.some((text) => TAR_UNPACKS.test(text)) ||
+          texts.some((text) => TAR_PRINTS.test(text) || /^(?:--help|--version|--list|--show-defaults|--usage)$/.test(text))) return;
     }
     const pattern = program === 'unzip' ? UNZIP_FOLDER : TAR_FOLDER;
     let folder = folderIndex < args.length ? this.folder : null;
+    let archive = oldFileIndex === -1 ? undefined : texts[oldFileIndex] ?? '';
     let download;
     for (let index = folderIndex === -1 ? 0 : 1; index < args.length; index += 1) {
       const text = texts[index];
       const option = pattern.exec(text);
+      const file = program === 'tar' && (index !== 0 || oldFileIndex === -1) ? TAR_FILE.exec(text) : null;
       if (index === folderIndex) folder = this.place(args[index]);
       else if (option !== null && option[1] !== '') folder = toPlace(option[1], this.folder);
       else if (option !== null) folder = args[index + 1] === undefined ? null : this.place(args[(index += 1)]);
-      else download ??= this.downloadOf(toPlace(text.replace(/^--file=/, ''), this.folder));
+      else if (file !== null) archive = file[1] || (text === '--file=' ? '' : texts[(index += 1)] ?? '');
+      else if (program === 'unzip') download ??= this.downloadOf(toPlace(text, this.folder));
+    }
+    if (program === 'tar') {
+      if (archive === undefined || archive === '-') {
+        if (command.stdin === undefined) download = this.pipedArchive(previous);
+        else if (command.stdin !== null) download = this.downloadOf(this.place(command.stdin));
+      } else if (archive !== '') {
+        download = this.downloadOf(toPlace(archive, this.folder));
+      }
     }
     if (download === undefined || folder === null || this.downloadOf(folder) !== undefined) return;
     const { line, column, offset, run } = download;

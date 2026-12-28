@@ -275,8 +275,10 @@ steps:
 Downloads that count are `actions/download-artifact` with a `run-id`, and
 `gh run download` with an id, that come from `github.event.workflow_run`.
 Without them an artifact belongs to the same run and is not reported. What
-`unzip` or `tar` unpacks from the artifact counts as well. Creating, listing or
-printing an archive does not.
+`unzip` or `tar` unpacks from the artifact counts as well. For tar archives
+read on standard input, the rule follows `< archive`, and `cat`, `zcat`,
+`gunzip -c` or `gzip -dc` in front of `| tar -x`. It also follows `tar -xf -` and respects the
+extraction directory. Creating, listing or printing an archive does not count.
 
 These ways of running a file or a project from the artifact are covered:
 
@@ -284,17 +286,25 @@ These ways of running a file or a project from the artifact are covered:
 - `sh`, `bash`, `dash`, `zsh` and `ksh`, also with `-c`, a pipe, `<` or `<( )`,
   and `eval "$(cat file)"`
 - `node`, `python`, `ruby`, `perl`, `php`, `tsx` and `ts-node` with a file
+- `npx` with a local package, also behind `--package`, `java -jar`, `bun` and
+  `deno` with a local file, and `go run` with a local file or package
+- `pytest` in an artifact folder, or with a path in it as its first words,
+  because collecting tests runs their code
 - `python -m` with any module when the current folder is from the artifact,
   because Python looks there first, unless `-I` or `-P` is given
 - `npm`, `pnpm` and `yarn` commands that run scripts, and `make`, in the folder
   or with an option such as `--prefix` or `-C` that names it
-- `npm install`, `pnpm add` and the like with a package file from the artifact,
-  also with `-g`
+- Builds and tests with `cargo`, `go`, `mvn` or `gradle`, and installs with
+  `bundle`, `composer` or `poetry`, in an artifact project. Known project
+  options such as `--manifest-path`, `-C`, `-f` and `--project-dir` are followed.
+- `npm install`, `pnpm add` and `yarn add` with a local path or `file:` spec,
+  along with Yarn's `link:` and `portal:` specs. This includes global installs
+  such as `npm install -g` and Yarn Classic's `yarn global add`.
 - `uses: ./folder` for an action in it
 
 Commands that only check or look up are fine: `bash -n`, `node --check`,
-`php -l`, `ruby -c` and `command -v`. `perl -c` is still reported, because it
-runs `BEGIN` blocks.
+`php -l`, `ruby -c`, `command -v`, and help and version commands for the
+build tools above. `perl -c` is still reported, because it runs `BEGIN` blocks.
 
 Folders are followed through `path`, `cd`, `working-directory`, variables,
 `github.workspace`, `runner.temp` and `steps.<id>.outputs.download-path`. An
@@ -315,10 +325,9 @@ none either: a fork can have a parent, which is no fork itself.
 Not covered: downloads in `actions/github-script` or through the API, files
 that are copied out of the folder first, code in PowerShell or cmd steps, and
 files that another program opens, such as the arguments of `docker` or `pip`.
-`python -c` and Python code on standard input are left out as well, although
-their imports also look in the current folder first. `npx`, `java -jar`, `bun`,
-`deno`, `go`, `pytest`, `cargo`, `mvn`, `gradle`, `bundle`, `composer`, `poetry`
-and `tar` with an archive on standard input are not read yet either.
+The rule leaves out `python -c` and Python code on standard input. It also
+leaves out archive data passed through intermediate pipe stages and command
+forms with unknown options, tasks or project locations.
 
 ## actions/missing-permissions
 

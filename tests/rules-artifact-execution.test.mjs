@@ -90,7 +90,7 @@ const RUNS = {
   'a tarball with an attached folder': 'tar -xzf dist/site.tgz -Cout\n./out/run',
   'a tarball with the folder in a group': 'tar -xzC out -f dist/site.tgz\n./out/run',
   'a tarball with the folder in a group without a dash': 'tar xzCf out dist/site.tgz\n./out/run',
-  'a tarball with a C in an attached file name': 'tar -xfCache.tgz dist/site.tgz\nnpm ci',
+  'a tarball with a C in an attached file name': 'tar -xf./dist/Cache.tgz\nnpm ci',
   'unzip with an attached folder': 'unzip dist/site.zip -dout\n./out/run',
   'unzip with the folder in a group': 'unzip -qd out dist/site.zip\n./out/run',
   'a tarball in the folder': 'mkdir out\ntar -xzf dist/site.tgz -C out\n./out/run',
@@ -324,4 +324,123 @@ test(`${RULE} says when a script is too long to read in full`, async (t) => {
   const result = await scanTree(t, { [FILE]: text });
   assert.ok(byRule(result, RULE).length > 0);
   assert.ok(result.incomplete.some((entry) => entry.code === 'shell-parser-work-limit'));
+});
+
+const EXTRA_FILES = [
+  ['npx ./dist/pkg.tgz', 'npx ./repo/pkg.tgz'],
+  ['npx --yes ./dist', 'npx --yes ./repo'],
+  ['java -jar dist/app.jar', 'java -jar repo/app.jar dist/app.jar'],
+  ['bun dist/x.js', 'bun repo/x.js dist/x.js'],
+  ['deno run dist/x.ts', 'deno run repo/x.ts dist/x.ts'],
+  ['go run ./dist/main.go', 'go run ./repo/main.go ./dist/data.json'],
+  ['cd dist && pytest', 'cd repo && pytest'],
+  ['npm install file:dist/pkg', 'npm install file:repo/pkg'],
+  ['pnpm add file:dist/pkg', 'pnpm add file:repo/pkg'],
+  ['yarn add file:dist/pkg', 'yarn add file:repo/pkg'],
+  ['yarn add link:dist/pkg', 'yarn add link:repo/pkg'],
+  ['yarn add local@link:dist/pkg', 'yarn add local@link:repo/pkg'],
+  ['yarn add portal:dist/pkg', 'yarn add portal:repo/pkg'],
+  ['yarn add local@portal:dist/pkg', 'yarn add local@portal:repo/pkg'],
+  ['yarn global add ./dist/x.tgz', 'yarn global add ./repo/x.tgz'],
+  ['java --class-path repo -Xmx1g -jar dist/app.jar', 'java --class-path dist/lib Main'],
+  ['bun --cwd dist run --env-file .env ./x.js', 'bun --cwd repo run ./x.js'],
+  ['deno run --config config.json --allow-read=repo dist/x.ts', 'deno run --config dist/deno.json repo/x.ts'],
+  ['go -C dist run -tags ci ./main.go', 'go -C repo run -tags ci ./main.go'],
+  ['npx -p ./dist/pkg.tgz tool', 'npx -p ./repo/pkg.tgz tool ./dist'],
+  ['npx --package=./dist/pkg.tgz tool', 'npx --package=org/dist tool'],
+  ['java -XX:+UseG1GC -Dverbose -jar dist/app.jar', 'java -XX:+UseG1GC -Dverbose=dist/x -jar repo/app.jar'],
+  ['deno run -RW --unstable-kv dist/x.ts', 'deno run -RW=dist npm:tool dist/x.ts'],
+  ['deno dist/x.ts', 'deno fmt dist/x.ts'],
+  ['pytest dist/tests -q', 'pytest repo/tests --junitxml dist/report.xml'],
+  ['pnpm add --config ./dist/pkg.tgz', 'pnpm add --config ./repo/pkg.tgz'],
+];
+
+for (const [script, clean] of EXTRA_FILES) {
+  test(`${RULE} follows ${script}`, async (t) => {
+    assert.equal((await findings(t, [download(), run(script)])).length, 1);
+    assert.deepEqual(await findings(t, [download(), run(clean)]), []);
+  });
+}
+
+const EXTRA_ARCHIVES = [
+  ['tar -x < dist/a.tar', 'tar -x < repo/a.tar'],
+  ['cat dist/a.tar | tar -x', 'cat repo/a.tar | tar -x'],
+  ['gunzip -c dist/a.tar.gz | tar -x', 'gunzip -c repo/a.tar.gz | tar -x'],
+  ['cat -- dist/a.tar | tar xf -', 'cat dist/a.tar | tar xf repo/a.tar'],
+  ['gunzip < dist/a.tar.gz | tar -x', 'gunzip dist/a.tar.gz | tar -x'],
+  ['gzip -dc dist/a.tar.gz | tar -x', 'gzip -c dist/a.tar.gz | tar -x'],
+  ['zcat dist/a.tar.gz | tar -x', 'zcat repo/a.tar.gz | tar -x'],
+  ['tar --extract --file=- 0< dist/a.tar', 'tar --extract --file=- 3< dist/a.tar'],
+  ['tar -x -C out < dist/a.tar', 'tar -x -C other < dist/a.tar'],
+];
+
+for (const [script, clean] of EXTRA_ARCHIVES) {
+  test(`${RULE} follows the archive in ${script}`, async (t) => {
+    const execute = script.includes('-C out') ? 'cd out && npm ci' : 'npm ci';
+    const [finding, ...rest] = await findings(t, [download(), run(`${script}\n${execute}`)]);
+    assert.equal(rest.length, 0);
+    assert.match(finding?.message ?? '', /npm ci/);
+    assert.deepEqual(finding.related.map((entry) => entry.kind), ['actions/artifact-download']);
+    assert.deepEqual(await findings(t, [download(), run(`${clean}\n${execute}`)]), []);
+  });
+}
+
+const EXTRA_BUILDS = [
+  ['cargo build', 'cargo build --manifest-path /tmp/repo/Cargo.toml', 'cargo build --manifest-path=dist/Cargo.toml --target-dir repo'],
+  ['go build ./...', 'go -C /tmp/repo build ./...', 'go -C dist build -o ../repo/tool ./...'],
+  ['cargo +nightly clippy', 'cargo +nightly test --manifest-path /tmp/repo/Cargo.toml', 'cargo +nightly test --no-fail-fast --manifest-path dist/Cargo.toml'],
+  ['go test -race -count 1 ./...', 'go -C /tmp/repo test ./...', 'go -C dist generate ./...'],
+  ['gradle bootJar', 'gradle -p /tmp/repo :a:b:build', 'gradle -p dist :a:b:assembleRelease'],
+  ['bundle', 'bundle --gemfile /tmp/repo/Gemfile', 'bundle --gemfile dist/Gemfile'],
+  ['composer update', 'composer update -d /tmp/repo', 'composer -d dist update'],
+  ['mvn package', 'mvn package -f /tmp/repo/pom.xml', 'mvn --file=dist/pom.xml -DskipTests package'],
+  ['gradle build', 'gradle build -p /tmp/repo', 'gradle --project-dir dist --max-workers 2 build'],
+  ['bundle install', 'bundle install --gemfile /tmp/repo/Gemfile', 'bundle install --gemfile=dist/Gemfile --jobs 2'],
+  ['composer install', 'composer install -d /tmp/repo', 'composer -ddist install --no-interaction'],
+  ['poetry install', 'poetry install -C /tmp/repo', 'poetry --directory=dist install --no-root'],
+  ['poetry install --only main', 'poetry install --project /tmp/repo', 'poetry -Pdist install --only main'],
+];
+
+for (const [script, clean, selected] of EXTRA_BUILDS) {
+  test(`${RULE} follows the project in ${script}`, async (t) => {
+    assert.equal((await findings(t, [download(null), run(script)])).length, 1);
+    assert.equal((await findings(t, [download(), run(selected)])).length, 1);
+    assert.deepEqual(await findings(t, [download(null), run(clean)]), []);
+    assert.deepEqual(await findings(t, [download(), run(script)]), []);
+  });
+}
+
+test(`${RULE} accepts inspection and ignores operands that are only option values`, async (t) => {
+  const commands = [
+    'npx --script-shell ./dist/shell --help', 'java --dry-run -jar dist/app.jar',
+    'java -version -jar dist/app.jar', 'bun --cwd dist --version',
+    'deno check dist/x.ts', 'deno run --help dist/x.ts',
+    'go run -n ./dist/main.go', 'cd dist && pytest --version',
+    'cargo --version', 'cargo +nightly fmt', 'go version', 'go vet ./...', 'gradle buildEnvironment', 'bundle -v', 'bundle config set path x', 'mvn --version', 'gradle tasks', 'bundle list',
+    'composer show', 'poetry show', 'cargo build --help', 'go build -n ./...',
+    'mvn help:effective-pom', 'gradle --version build', 'bundle install --help',
+    'composer install --dry-run', 'poetry install --dry-run', 'yarn global list',
+    'yarn global add registry-package', 'npm install -g org/dist',
+  ];
+  assert.deepEqual(await findings(t, [download(null), run(commands.join('\n'))]), []);
+  const onlyValues = 'npm install --cache file:dist/pkg\npnpm add --filter file:dist/pkg\nyarn global add --prefix ./dist/x.tgz registry-package';
+  assert.deepEqual(await findings(t, [download(), run(onlyValues)]), []);
+});
+
+test(`${RULE} accepts tar that does not extract its artifact input`, async (t) => {
+  const commands = [
+    'tar -t < dist/a.tar', 'gunzip -c dist/a.tar.gz | tar -xO', 'tar --help -x < dist/a.tar',
+    'tar -xf repo/a.tar < dist/a.tar', 'tar -x < dist/a.tar < repo/a.tar',
+    'tar -xf repo/a.tar dist/member.txt',
+    'cat dist/a.tar | tar -x < repo/a.tar', 'ls dist/a.tar | tar -x',
+    'cat dist/a.tar | grep -v note | tar -x', 'cat dist/a.tar > repo/a.tar | tar -x',
+    'gunzip -t dist/a.tar.gz | tar -x', 'cat dist/a.tar | tar -x <<EOF\ndata\nEOF',
+  ];
+  assert.deepEqual(await findings(t, [download(), run(`${commands.join('\n')}\nnpm ci`)]), []);
+});
+
+test(`${RULE} accepts the new commands in a guarded job`, async (t) => {
+  const commands = [EXTRA_ARCHIVES[0][0], ...EXTRA_FILES.map(([script]) => script), ...EXTRA_BUILDS.map(([script]) => script)];
+  const job = "if: github.event.workflow_run.event == 'push'";
+  assert.deepEqual(await findings(t, [download(), run(commands.join('\n'))], { job }), []);
 });
